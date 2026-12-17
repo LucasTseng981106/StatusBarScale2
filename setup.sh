@@ -81,6 +81,7 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.RelativeLayout;
 
@@ -144,10 +145,7 @@ public class Hook implements IXposedHookLoadPackage {
         @Override
         protected void beforeHookedMethod(MethodHookParam p) {
             try {
-                float s0 = currentScale();
-                boolean hit = (PSB != null && PSB.isInstance(p.thisObject))
-                        || (lockOn && KG != null && KG.isInstance(p.thisObject));
-                if (!hit) return;
+                if (PSB == null || !PSB.isInstance(p.thisObject)) return;
                 float s = currentScale();
                 if (s <= 1.001f) return;
                 View v = (View) p.thisObject;
@@ -159,6 +157,31 @@ public class Hook implements IXposedHookLoadPackage {
                     v.setScaleX(s);
                     v.setScaleY(s);
                     XposedBridge.log("SbScale: status bar scaled x" + s);
+                }
+            } catch (Throwable ignored) { }
+        }
+    };
+
+    /** Lock screen: leave the container alone, scale right group about its right edge, others about their centre. */
+    static final XC_MethodHook LAYOUT = new XC_MethodHook() {
+        @Override
+        protected void afterHookedMethod(MethodHookParam p) {
+            try {
+                if (KG == null || !KG.isInstance(p.thisObject)) return;
+                float s = currentScale();
+                if (!lockOn || s <= 1.001f) return;
+                ViewGroup g = (ViewGroup) p.thisObject;
+                int W = g.getWidth();
+                for (int i = 0; i < g.getChildCount(); i++) {
+                    View c = g.getChildAt(i);
+                    int w = c.getWidth(), h = c.getHeight();
+                    if (c.getVisibility() == View.GONE || w <= 0 || h <= 0) continue;
+                    // right-aligned group keeps its right edge; everything else grows about its own centre
+                    float px = c.getRight() > W * 0.85f ? w : w / 2f;
+                    c.setPivotX(px);
+                    c.setPivotY(h / 2f);
+                    c.setScaleX(s);
+                    c.setScaleY(s);
                 }
             } catch (Throwable ignored) { }
         }
@@ -176,7 +199,8 @@ public class Hook implements IXposedHookLoadPackage {
         }
         try {
             KG = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.KeyguardStatusBarView");
-            XposedBridge.hookAllMethods(RelativeLayout.class, "onMeasure", MEASURE);
+            XposedBridge.hookAllMethods(RelativeLayout.class, "onLayout", LAYOUT);
+            XposedBridge.hookAllMethods(FrameLayout.class, "onLayout", LAYOUT);
             XposedBridge.log("SbScale: found KeyguardStatusBarView, super=" + KG.getSuperclass().getName());
         } catch (Throwable t) {
             XposedBridge.log("SbScale: KeyguardStatusBarView not found: " + t);
