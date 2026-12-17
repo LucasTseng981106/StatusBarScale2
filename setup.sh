@@ -47,7 +47,7 @@ cat > "app/src/main/AndroidManifest.xml" <<'__EOF__'
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:label="SB Scale" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="Enlarge status bar clock, battery and icons (SystemUI only)" />
+        <meta-data android:name="xposeddescription" android:value="Status-bar-only DPI scale (SystemUI only)" />
         <meta-data android:name="xposedminversion" android:value="93" />
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
         <provider android:name=".ConfigProvider" android:authorities="com.example.sbscale.cfg" android:exported="true" />
@@ -78,51 +78,27 @@ cat > "app/src/main/java/com/example/sbscale/Hook.java" <<'__EOF__'
 package com.example.sbscale;
 
 import android.content.Context;
-import android.content.res.Resources;
-import android.content.res.TypedArray;
 import android.database.Cursor;
 import android.net.Uri;
-import android.util.TypedValue;
-import android.widget.TextView;
-
-import java.util.Arrays;
-import java.util.HashSet;
-import java.util.Set;
-
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
+import android.view.View;
+import android.widget.FrameLayout;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+/**
+ * Status-bar-only "DPI": lay the status bar root view out in a (1/scale) sized space,
+ * then scale it back up by `scale` with pivot (0,0). Everything inside (clock, icons,
+ * battery, Compose content) grows together, like a higher density just for this view.
+ */
 public class Hook implements IXposedHookLoadPackage {
-    static final ConcurrentHashMap<Integer, Boolean> MATCH = new ConcurrentHashMap<>();
     static volatile float scaleValue = BuildConfig.SCALE;
     static volatile boolean loaded = false;
-
-    // Exact SystemUI dimen names (taken from this device's resources.arsc). Status bar height is NOT touched.
-    static final Set<String> NAMES = new HashSet<>(Arrays.asList(
-            "status_bar_clock_size",
-            "status_bar_icon_size", "status_bar_icon_size_sp",
-            "status_bar_icon_drawing_size", "status_bar_icon_drawing_size_dark",
-            "status_bar_bindable_icon_size",
-            "status_bar_composable_icon_height", "status_bar_composable_icon_height_with_embedded_padding",
-            "status_bar_composable_wifi_icon_height", "status_bar_composable_vpn_icon_height",
-            "status_bar_composable_battery_icon_height",
-            "status_bar_icon_container_height", "system_icons_height",
-            "status_bar_mobile_container_height", "status_bar_mobile_container_height_updated",
-            "status_bar_mobile_inout_container_size", "status_bar_wifi_inout_container_size",
-            "status_bar_mobile_signal_size", "status_bar_mobile_signal_size_updated",
-            "status_bar_mobile_type_size", "status_bar_mobile_type_size_updated",
-            "status_bar_mobile_roam_size", "status_bar_mobile_roam_size_updated",
-            "status_bar_wifi_signal_size", "status_bar_wifi_signal_height_updated",
-            "battery_level_text_size_start", "battery_level_text_size_end",
-            "status_bar_system_icon_spacing", "status_bar_composable_icon_spacing"));
-
     static volatile boolean reading = false;
     static int attempts = 0;
+    static Class<?> PSB;
 
     /** Scale read from the module app's ContentProvider (content://com.example.sbscale.cfg/pct). */
     static float currentScale() {
@@ -137,7 +113,7 @@ public class Hook implements IXposedHookLoadPackage {
                     if (c != null) {
                         try {
                             if (c.moveToFirst()) {
-                                scaleValue = Math.max(0.5f, Math.min(3f, c.getInt(0) / 100f));
+                                scaleValue = Math.max(1f, Math.min(3f, c.getInt(0) / 100f));
                                 loaded = true;
                                 XposedBridge.log("SbScale: scale=" + scaleValue);
                             }
@@ -153,73 +129,28 @@ public class Hook implements IXposedHookLoadPackage {
         return scaleValue;
     }
 
-    static float factor(Resources res, int id) {
-        Boolean m = MATCH.get(id);
-        if (m == null) {
-            boolean hit = false;
-            try {
-                if ("dimen".equals(res.getResourceTypeName(id))) {
-                    String n = res.getResourceEntryName(id);
-                    hit = NAMES.contains(n);
-                    if (hit) XposedBridge.log("SbScale: matched " + n);
-                }
-            } catch (Throwable ignored) { }
-            MATCH.put(id, hit);
-            m = hit;
-        }
-        return m ? currentScale() : 1f;
+    static int shrink(int spec, float s) {
+        int mode = View.MeasureSpec.getMode(spec);
+        if (mode == View.MeasureSpec.UNSPECIFIED) return spec;
+        return View.MeasureSpec.makeMeasureSpec(Math.round(View.MeasureSpec.getSize(spec) / s), mode);
     }
 
-    static Object scale(Object r, float f, boolean positiveOnly) {
-        if (r instanceof Integer) {
-            int v = (Integer) r;
-            if (v <= 0 && positiveOnly) return r;
-            return Math.max(1, Math.round(v * f));
-        }
-        if (r instanceof Float) return ((Float) r) * f;
-        return r;
-    }
-
-    static final XC_MethodHook RES_HOOK = new XC_MethodHook() {
+    static final XC_MethodHook MEASURE = new XC_MethodHook() {
         @Override
-        protected void afterHookedMethod(MethodHookParam p) {
+        protected void beforeHookedMethod(MethodHookParam p) {
             try {
-                if (p.args == null || p.args.length < 1 || !(p.args[0] instanceof Integer)) return;
-                int id = (Integer) p.args[0];
-                if (id == 0) return;
-                float f = factor((Resources) p.thisObject, id);
-                if (f != 1f) p.setResult(scale(p.getResult(), f, true));
-            } catch (Throwable ignored) { }
-        }
-    };
-
-    static final XC_MethodHook TA_HOOK = new XC_MethodHook() {
-        @Override
-        protected void afterHookedMethod(MethodHookParam p) {
-            try {
-                if (p.args == null || p.args.length < 1 || !(p.args[0] instanceof Integer)) return;
-                TypedArray ta = (TypedArray) p.thisObject;
-                int id = ta.getResourceId((Integer) p.args[0], 0);
-                if (id == 0) return;
-                float f = factor(ta.getResources(), id);
-                if (f != 1f) p.setResult(scale(p.getResult(), f, true));
-            } catch (Throwable ignored) { }
-        }
-    };
-
-    // Fallback for a View-based clock: make sure its text size follows the (scaled) resource.
-    static final XC_MethodHook CLOCK_HOOK = new XC_MethodHook() {
-        @Override
-        protected void afterHookedMethod(MethodHookParam p) {
-            try {
-                TextView tv = (TextView) p.thisObject;
-                Resources r = tv.getResources();
-                int id = r.getIdentifier("status_bar_clock_size", "dimen", "com.android.systemui");
-                if (id == 0) return;
-                int target = r.getDimensionPixelSize(id);
-                if (Math.abs(tv.getTextSize() - target) > 1f) {
-                    tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, target);
-                    XposedBridge.log("SbScale: clock text size -> " + target);
+                if (PSB == null || !PSB.isInstance(p.thisObject)) return;
+                float s = currentScale();
+                if (s <= 1.001f) return;
+                View v = (View) p.thisObject;
+                p.args[0] = shrink((Integer) p.args[0], s);
+                p.args[1] = shrink((Integer) p.args[1], s);
+                if (v.getScaleX() != s || v.getPivotX() != 0f || v.getPivotY() != 0f) {
+                    v.setPivotX(0f);
+                    v.setPivotY(0f);
+                    v.setScaleX(s);
+                    v.setScaleY(s);
+                    XposedBridge.log("SbScale: status bar scaled x" + s);
                 }
             } catch (Throwable ignored) { }
         }
@@ -228,19 +159,12 @@ public class Hook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!"com.android.systemui".equals(lpparam.packageName)) return;
-        XposedBridge.log("SbScale: loaded in SystemUI");
-        for (String m : new String[]{"getDimensionPixelSize", "getDimension", "getDimensionPixelOffset"}) {
-            XposedBridge.hookAllMethods(Resources.class, m, RES_HOOK);
-        }
-        for (String m : new String[]{"getDimensionPixelSize", "getDimension", "getDimensionPixelOffset", "getLayoutDimension"}) {
-            XposedBridge.hookAllMethods(TypedArray.class, m, TA_HOOK);
-        }
         try {
-            Class<?> clock = lpparam.classLoader.loadClass("com.android.systemui.statusbar.policy.Clock");
-            XposedBridge.hookAllMethods(clock, "onAttachedToWindow", CLOCK_HOOK);
-            XposedBridge.log("SbScale: hooked Clock view");
+            PSB = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.PhoneStatusBarView");
+            XposedBridge.hookAllMethods(FrameLayout.class, "onMeasure", MEASURE);
+            XposedBridge.log("SbScale: hooked PhoneStatusBarView measure");
         } catch (Throwable t) {
-            XposedBridge.log("SbScale: Clock view class not found (compose clock?)");
+            XposedBridge.log("SbScale: PhoneStatusBarView not found: " + t);
         }
     }
 }
