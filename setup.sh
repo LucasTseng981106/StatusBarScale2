@@ -81,6 +81,8 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.RelativeLayout;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -97,16 +99,9 @@ public class Hook implements IXposedHookLoadPackage {
     static volatile boolean loaded = false;
     static volatile boolean reading = false;
     static int attempts = 0;
-    static final String[] TARGET_NAMES = {
-            "com.android.systemui.statusbar.phone.PhoneStatusBarView",      // home / apps
-            "com.android.systemui.statusbar.phone.KeyguardStatusBarView"    // lock screen
-    };
-    static final java.util.List<Class<?>> TARGETS = new java.util.concurrent.CopyOnWriteArrayList<>();
-
-    static boolean isTarget(Object o) {
-        for (Class<?> c : TARGETS) if (c.isInstance(o)) return true;
-        return false;
-    }
+    static Class<?> PSB;
+    static Class<?> KG;
+    static volatile boolean lockOn = false;
 
     /** Scale read from the module app's ContentProvider (content://com.example.sbscale.cfg/pct). */
     static float currentScale() {
@@ -121,9 +116,11 @@ public class Hook implements IXposedHookLoadPackage {
                     if (c != null) {
                         try {
                             if (c.moveToFirst()) {
+                                int li = c.getColumnIndex("lock");
+                                lockOn = li >= 0 && c.getInt(li) == 1;
                                 scaleValue = Math.max(1f, Math.min(3f, c.getInt(0) / 100f));
                                 loaded = true;
-                                XposedBridge.log("SbScale: scale=" + scaleValue);
+                                XposedBridge.log("SbScale: scale=" + scaleValue + " lock=" + lockOn);
                             }
                         } finally { c.close(); }
                     }
@@ -147,7 +144,10 @@ public class Hook implements IXposedHookLoadPackage {
         @Override
         protected void beforeHookedMethod(MethodHookParam p) {
             try {
-                if (TARGETS.isEmpty() || !isTarget(p.thisObject)) return;
+                float s0 = currentScale();
+                boolean hit = (PSB != null && PSB.isInstance(p.thisObject))
+                        || (lockOn && KG != null && KG.isInstance(p.thisObject));
+                if (!hit) return;
                 float s = currentScale();
                 if (s <= 1.001f) return;
                 View v = (View) p.thisObject;
@@ -167,17 +167,19 @@ public class Hook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!"com.android.systemui".equals(lpparam.packageName)) return;
-        for (String n : TARGET_NAMES) {
-            try {
-                TARGETS.add(lpparam.classLoader.loadClass(n));
-                XposedBridge.log("SbScale: found " + n);
-            } catch (Throwable t) {
-                XposedBridge.log("SbScale: NOT found " + n);
-            }
+        try {
+            PSB = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.PhoneStatusBarView");
+            XposedBridge.hookAllMethods(FrameLayout.class, "onMeasure", MEASURE);
+            XposedBridge.log("SbScale: hooked PhoneStatusBarView measure");
+        } catch (Throwable t) {
+            XposedBridge.log("SbScale: PhoneStatusBarView not found: " + t);
         }
-        if (!TARGETS.isEmpty()) {
-            XposedBridge.hookAllMethods(View.class, "measure", MEASURE);
-            XposedBridge.log("SbScale: hooked View.measure");
+        try {
+            KG = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.KeyguardStatusBarView");
+            XposedBridge.hookAllMethods(RelativeLayout.class, "onMeasure", MEASURE);
+            XposedBridge.log("SbScale: found KeyguardStatusBarView, super=" + KG.getSuperclass().getName());
+        } catch (Throwable t) {
+            XposedBridge.log("SbScale: KeyguardStatusBarView not found: " + t);
         }
     }
 }
@@ -198,8 +200,9 @@ public class ConfigProvider extends ContentProvider {
     @Override
     public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
         int pct = getContext().getSharedPreferences("cfg", 0).getInt("pct", Math.round(BuildConfig.SCALE * 100f));
-        MatrixCursor c = new MatrixCursor(new String[]{"pct"});
-        c.addRow(new Object[]{pct});
+        MatrixCursor c = new MatrixCursor(new String[]{"pct", "lock"});
+        int lock = getContext().getSharedPreferences("cfg", 0).getBoolean("lock", false) ? 1 : 0;
+        c.addRow(new Object[]{pct, lock});
         return c;
     }
 
@@ -280,6 +283,15 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-1, dp(54));
         lp2.topMargin = dp(12);
         root.addView(reset, lp2);
+
+        android.widget.Switch lockSw = new android.widget.Switch(this);
+        lockSw.setText("鎖定畫面也放大（實驗中）");
+        lockSw.setTextColor(Color.WHITE);
+        lockSw.setChecked(getSharedPreferences("cfg", 0).getBoolean("lock", false));
+        lockSw.setOnCheckedChangeListener((v, on) -> getSharedPreferences("cfg", 0).edit().putBoolean("lock", on).commit());
+        LinearLayout.LayoutParams lp3 = new LinearLayout.LayoutParams(-1, -2);
+        lp3.topMargin = dp(24);
+        root.addView(lockSw, lp3);
 
         TextView hint = new TextView(this);
         hint.setText("需要在 LSPosed 啟用本模組並勾選「系統介面」。套用會存下倍率並用 root 重啟 SystemUI，畫面會黑一下。");
