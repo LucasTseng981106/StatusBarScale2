@@ -82,6 +82,12 @@ import android.content.res.Resources;
 import android.content.res.TypedArray;
 import android.database.Cursor;
 import android.net.Uri;
+import android.util.TypedValue;
+import android.widget.TextView;
+
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -96,13 +102,24 @@ public class Hook implements IXposedHookLoadPackage {
     static volatile float scaleValue = BuildConfig.SCALE;
     static volatile boolean loaded = false;
 
-    // SystemUI only: clock / icon / battery / signal sizes. Status bar height is NOT touched.
-    static final Pattern UI_INC = Pattern.compile(
-            "^(status_bar|statusbar|battery|signal|wifi|mobile|system_icon).*"
-            + "(clock_size|icon_size|icon_drawing_size|icon_width|icon_height|icons_height|battery.*(size|width|height)|text_size)"
-            + "|^battery.*(size|width|height)");
-    static final Pattern UI_EXC = Pattern.compile(
-            "^status_bar_height|padding|margin|notification|keyguard|lockscreen|qs_|quick|shelf|ongoing|chip|privacy|ambient|heads_up|gesture|min_|max_");
+    // Exact SystemUI dimen names (taken from this device's resources.arsc). Status bar height is NOT touched.
+    static final Set<String> NAMES = new HashSet<>(Arrays.asList(
+            "status_bar_clock_size",
+            "status_bar_icon_size", "status_bar_icon_size_sp",
+            "status_bar_icon_drawing_size", "status_bar_icon_drawing_size_dark",
+            "status_bar_bindable_icon_size",
+            "status_bar_composable_icon_height", "status_bar_composable_icon_height_with_embedded_padding",
+            "status_bar_composable_wifi_icon_height", "status_bar_composable_vpn_icon_height",
+            "status_bar_composable_battery_icon_height",
+            "status_bar_icon_container_height", "system_icons_height",
+            "status_bar_mobile_container_height", "status_bar_mobile_container_height_updated",
+            "status_bar_mobile_inout_container_size", "status_bar_wifi_inout_container_size",
+            "status_bar_mobile_signal_size", "status_bar_mobile_signal_size_updated",
+            "status_bar_mobile_type_size", "status_bar_mobile_type_size_updated",
+            "status_bar_mobile_roam_size", "status_bar_mobile_roam_size_updated",
+            "status_bar_wifi_signal_size", "status_bar_wifi_signal_height_updated",
+            "battery_level_text_size_start", "battery_level_text_size_end",
+            "status_bar_system_icon_spacing", "status_bar_composable_icon_spacing"));
 
     static volatile boolean reading = false;
     static int attempts = 0;
@@ -143,7 +160,7 @@ public class Hook implements IXposedHookLoadPackage {
             try {
                 if ("dimen".equals(res.getResourceTypeName(id))) {
                     String n = res.getResourceEntryName(id);
-                    hit = UI_INC.matcher(n).find() && !UI_EXC.matcher(n).find();
+                    hit = NAMES.contains(n);
                     if (hit) XposedBridge.log("SbScale: matched " + n);
                 }
             } catch (Throwable ignored) { }
@@ -190,6 +207,24 @@ public class Hook implements IXposedHookLoadPackage {
         }
     };
 
+    // Fallback for a View-based clock: make sure its text size follows the (scaled) resource.
+    static final XC_MethodHook CLOCK_HOOK = new XC_MethodHook() {
+        @Override
+        protected void afterHookedMethod(MethodHookParam p) {
+            try {
+                TextView tv = (TextView) p.thisObject;
+                Resources r = tv.getResources();
+                int id = r.getIdentifier("status_bar_clock_size", "dimen", "com.android.systemui");
+                if (id == 0) return;
+                int target = r.getDimensionPixelSize(id);
+                if (Math.abs(tv.getTextSize() - target) > 1f) {
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, target);
+                    XposedBridge.log("SbScale: clock text size -> " + target);
+                }
+            } catch (Throwable ignored) { }
+        }
+    };
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!"com.android.systemui".equals(lpparam.packageName)) return;
@@ -199,6 +234,13 @@ public class Hook implements IXposedHookLoadPackage {
         }
         for (String m : new String[]{"getDimensionPixelSize", "getDimension", "getDimensionPixelOffset", "getLayoutDimension"}) {
             XposedBridge.hookAllMethods(TypedArray.class, m, TA_HOOK);
+        }
+        try {
+            Class<?> clock = lpparam.classLoader.loadClass("com.android.systemui.statusbar.policy.Clock");
+            XposedBridge.hookAllMethods(clock, "onAttachedToWindow", CLOCK_HOOK);
+            XposedBridge.log("SbScale: hooked Clock view");
+        } catch (Throwable t) {
+            XposedBridge.log("SbScale: Clock view class not found (compose clock?)");
         }
     }
 }
