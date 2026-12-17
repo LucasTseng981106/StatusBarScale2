@@ -45,12 +45,12 @@ mkdir -p "app/src/main"
 cat > "app/src/main/AndroidManifest.xml" <<'__EOF__'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
     <application android:label="SB Scale" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription" android:value="Enlarge status bar clock, battery and icons (SystemUI only)" />
         <meta-data android:name="xposedminversion" android:value="93" />
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+        <provider android:name=".ConfigProvider" android:authorities="com.example.sbscale.cfg" android:exported="true" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -77,11 +77,11 @@ mkdir -p "app/src/main/java/com/example/sbscale"
 cat > "app/src/main/java/com/example/sbscale/Hook.java" <<'__EOF__'
 package com.example.sbscale;
 
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
-import android.provider.Settings;
+import android.database.Cursor;
+import android.net.Uri;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -92,7 +92,6 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class Hook implements IXposedHookLoadPackage {
-    static final String KEY = "sbscale_pct";
     static final ConcurrentHashMap<Integer, Boolean> MATCH = new ConcurrentHashMap<>();
     static volatile float scaleValue = BuildConfig.SCALE;
     static volatile boolean loaded = false;
@@ -105,19 +104,34 @@ public class Hook implements IXposedHookLoadPackage {
     static final Pattern UI_EXC = Pattern.compile(
             "^status_bar_height|padding|margin|notification|keyguard|lockscreen|qs_|quick|shelf|ongoing|chip|privacy|ambient|heads_up|gesture|min_|max_");
 
-    /** Scale in percent, read from Settings.System (written by the module app). */
+    static volatile boolean reading = false;
+    static int attempts = 0;
+
+    /** Scale read from the module app's ContentProvider (content://com.example.sbscale.cfg/pct). */
     static float currentScale() {
-        if (!loaded) {
+        if (!loaded && !reading && attempts < 5) {
+            reading = true;
             try {
                 Object app = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
                 if (app != null) {
-                    ContentResolver cr = ((Context) app).getContentResolver();
-                    int pct = Settings.System.getInt(cr, KEY, Math.round(BuildConfig.SCALE * 100f));
-                    scaleValue = Math.max(0.5f, Math.min(3f, pct / 100f));
-                    loaded = true;
-                    XposedBridge.log("SbScale: scale=" + scaleValue);
+                    attempts++;
+                    Cursor c = ((Context) app).getContentResolver()
+                            .query(Uri.parse("content://com.example.sbscale.cfg/pct"), null, null, null, null);
+                    if (c != null) {
+                        try {
+                            if (c.moveToFirst()) {
+                                scaleValue = Math.max(0.5f, Math.min(3f, c.getInt(0) / 100f));
+                                loaded = true;
+                                XposedBridge.log("SbScale: scale=" + scaleValue);
+                            }
+                        } finally { c.close(); }
+                    }
                 }
-            } catch (Throwable ignored) { }
+            } catch (Throwable t) {
+                XposedBridge.log("SbScale: read failed " + t);
+            } finally {
+                reading = false;
+            }
         }
         return scaleValue;
     }
@@ -190,15 +204,39 @@ public class Hook implements IXposedHookLoadPackage {
 }
 __EOF__
 mkdir -p "app/src/main/java/com/example/sbscale"
+cat > "app/src/main/java/com/example/sbscale/ConfigProvider.java" <<'__EOF__'
+package com.example.sbscale;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.net.Uri;
+
+public class ConfigProvider extends ContentProvider {
+    @Override public boolean onCreate() { return true; }
+
+    @Override
+    public Cursor query(Uri uri, String[] projection, String selection, String[] selectionArgs, String sortOrder) {
+        int pct = getContext().getSharedPreferences("cfg", 0).getInt("pct", Math.round(BuildConfig.SCALE * 100f));
+        MatrixCursor c = new MatrixCursor(new String[]{"pct"});
+        c.addRow(new Object[]{pct});
+        return c;
+    }
+
+    @Override public String getType(Uri uri) { return null; }
+    @Override public Uri insert(Uri uri, ContentValues values) { return null; }
+    @Override public int delete(Uri uri, String selection, String[] selectionArgs) { return 0; }
+    @Override public int update(Uri uri, ContentValues values, String selection, String[] selectionArgs) { return 0; }
+}
+__EOF__
+mkdir -p "app/src/main/java/com/example/sbscale"
 cat > "app/src/main/java/com/example/sbscale/MainActivity.java" <<'__EOF__'
 package com.example.sbscale;
 
 import android.app.Activity;
-import android.content.Intent;
 import android.graphics.Color;
-import android.net.Uri;
 import android.os.Bundle;
-import android.provider.Settings;
 import android.view.Gravity;
 import android.widget.Button;
 import android.widget.LinearLayout;
@@ -207,7 +245,6 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 public class MainActivity extends Activity {
-    static final String KEY = "sbscale_pct";
     int pct;
     TextView label;
 
@@ -218,7 +255,7 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         getWindow().setStatusBarColor(Color.parseColor("#0F1115"));
         getWindow().setNavigationBarColor(Color.parseColor("#0F1115"));
-        pct = Settings.System.getInt(getContentResolver(), KEY, Math.round(BuildConfig.SCALE * 100f));
+        pct = getSharedPreferences("cfg", 0).getInt("pct", Math.round(BuildConfig.SCALE * 100f));
         pct = Math.max(100, Math.min(200, pct));
 
         LinearLayout root = new LinearLayout(this);
@@ -266,7 +303,7 @@ public class MainActivity extends Activity {
         root.addView(reset, lp2);
 
         TextView hint = new TextView(this);
-        hint.setText("需要在 LSPosed 啟用本模組並勾選「系統介面」。套用會用 root 重啟 SystemUI，畫面會黑一下。");
+        hint.setText("需要在 LSPosed 啟用本模組並勾選「系統介面」。套用會存下倍率並用 root 重啟 SystemUI，畫面會黑一下。");
         hint.setTextColor(Color.parseColor("#8A93A3"));
         hint.setTextSize(12);
         hint.setPadding(0, dp(24), 0, 0);
@@ -279,12 +316,7 @@ public class MainActivity extends Activity {
     void show() { label.setText(pct + "%"); }
 
     void apply() {
-        if (!Settings.System.canWrite(this)) {
-            Toast.makeText(this, "請先允許「修改系統設定」，回來再按一次", Toast.LENGTH_LONG).show();
-            startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName())));
-            return;
-        }
-        Settings.System.putInt(getContentResolver(), KEY, pct);
+        getSharedPreferences("cfg", 0).edit().putInt("pct", pct).commit();
         new Thread(() -> {
             try {
                 Runtime.getRuntime().exec(new String[]{"su", "-c", "killall com.android.systemui"}).waitFor();
