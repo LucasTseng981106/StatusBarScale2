@@ -36,6 +36,17 @@ android {
         versionName = "1.0"
         buildConfigField("float", "SCALE", "${sc}f")
     }
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("../release-key.jks")
+            storePassword = "android"
+            keyAlias = "key"
+            keyPassword = "android"
+        }
+    }
+    buildTypes {
+        getByName("debug") { signingConfig = signingConfigs.getByName("fixed") }
+    }
     buildFeatures { buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
@@ -162,6 +173,25 @@ public class Hook implements IXposedHookLoadPackage {
         }
     };
 
+    /**
+     * The system sets the status bar's left/right insets (rounded corners, cutout) as padding in px.
+     * Because we scale the whole view, divide left/right padding by the scale so the visible
+     * margin stays the same as stock.
+     */
+    static final XC_MethodHook PADDING = new XC_MethodHook() {
+        @Override
+        protected void beforeHookedMethod(MethodHookParam p) {
+            try {
+                if (PSB == null || !PSB.isInstance(p.thisObject)) return;
+                float s = currentScale();
+                if (s <= 1.001f || p.args == null || p.args.length != 4) return;
+                if (!(p.args[0] instanceof Integer) || !(p.args[2] instanceof Integer)) return;
+                p.args[0] = Math.round(((Integer) p.args[0]) / s);
+                p.args[2] = Math.round(((Integer) p.args[2]) / s);
+            } catch (Throwable ignored) { }
+        }
+    };
+
     /** Lock screen: leave the container alone, scale right group about its right edge, others about their centre. */
     static final XC_MethodHook LAYOUT = new XC_MethodHook() {
         @Override
@@ -193,7 +223,9 @@ public class Hook implements IXposedHookLoadPackage {
         try {
             PSB = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.PhoneStatusBarView");
             XposedBridge.hookAllMethods(FrameLayout.class, "onMeasure", MEASURE);
-            XposedBridge.log("SbScale: hooked PhoneStatusBarView measure");
+            XposedBridge.hookAllMethods(View.class, "setPadding", PADDING);
+            XposedBridge.hookAllMethods(View.class, "setPaddingRelative", PADDING);
+            XposedBridge.log("SbScale: hooked PhoneStatusBarView measure + padding");
         } catch (Throwable t) {
             XposedBridge.log("SbScale: PhoneStatusBarView not found: " + t);
         }
