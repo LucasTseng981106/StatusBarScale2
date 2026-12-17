@@ -81,7 +81,6 @@ import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
 import android.view.View;
-import android.widget.FrameLayout;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -98,7 +97,16 @@ public class Hook implements IXposedHookLoadPackage {
     static volatile boolean loaded = false;
     static volatile boolean reading = false;
     static int attempts = 0;
-    static Class<?> PSB;
+    static final String[] TARGET_NAMES = {
+            "com.android.systemui.statusbar.phone.PhoneStatusBarView",      // home / apps
+            "com.android.systemui.statusbar.phone.KeyguardStatusBarView"    // lock screen
+    };
+    static final java.util.List<Class<?>> TARGETS = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    static boolean isTarget(Object o) {
+        for (Class<?> c : TARGETS) if (c.isInstance(o)) return true;
+        return false;
+    }
 
     /** Scale read from the module app's ContentProvider (content://com.example.sbscale.cfg/pct). */
     static float currentScale() {
@@ -139,7 +147,7 @@ public class Hook implements IXposedHookLoadPackage {
         @Override
         protected void beforeHookedMethod(MethodHookParam p) {
             try {
-                if (PSB == null || !PSB.isInstance(p.thisObject)) return;
+                if (TARGETS.isEmpty() || !isTarget(p.thisObject)) return;
                 float s = currentScale();
                 if (s <= 1.001f) return;
                 View v = (View) p.thisObject;
@@ -159,12 +167,17 @@ public class Hook implements IXposedHookLoadPackage {
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!"com.android.systemui".equals(lpparam.packageName)) return;
-        try {
-            PSB = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.PhoneStatusBarView");
-            XposedBridge.hookAllMethods(FrameLayout.class, "onMeasure", MEASURE);
-            XposedBridge.log("SbScale: hooked PhoneStatusBarView measure");
-        } catch (Throwable t) {
-            XposedBridge.log("SbScale: PhoneStatusBarView not found: " + t);
+        for (String n : TARGET_NAMES) {
+            try {
+                TARGETS.add(lpparam.classLoader.loadClass(n));
+                XposedBridge.log("SbScale: found " + n);
+            } catch (Throwable t) {
+                XposedBridge.log("SbScale: NOT found " + n);
+            }
+        }
+        if (!TARGETS.isEmpty()) {
+            XposedBridge.hookAllMethods(View.class, "measure", MEASURE);
+            XposedBridge.log("SbScale: hooked View.measure");
         }
     }
 }
