@@ -45,11 +45,18 @@ mkdir -p "app/src/main"
 cat > "app/src/main/AndroidManifest.xml" <<'__EOF__'
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application android:label="SB Scale" android:allowBackup="false">
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <application android:label="SB Scale" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="Enlarge status bar clock, battery and icons" />
+        <meta-data android:name="xposeddescription" android:value="Enlarge status bar clock, battery and icons (SystemUI only)" />
         <meta-data android:name="xposedminversion" android:value="93" />
         <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>
 __EOF__
@@ -58,7 +65,6 @@ cat > "app/src/main/res/values/arrays.xml" <<'__EOF__'
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string-array name="xposed_scope">
-        <item>android</item>
         <item>com.android.systemui</item>
     </string-array>
 </resources>
@@ -71,8 +77,11 @@ mkdir -p "app/src/main/java/com/example/sbscale"
 cat > "app/src/main/java/com/example/sbscale/Hook.java" <<'__EOF__'
 package com.example.sbscale;
 
+import android.content.ContentResolver;
+import android.content.Context;
 import android.content.res.Resources;
 import android.content.res.TypedArray;
+import android.provider.Settings;
 
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
@@ -83,39 +92,51 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class Hook implements IXposedHookLoadPackage {
-    static final float S = BuildConfig.SCALE;
-    static final ConcurrentHashMap<Integer, Float> CACHE = new ConcurrentHashMap<>();
-    static boolean sysServer = false;
+    static final String KEY = "sbscale_pct";
+    static final ConcurrentHashMap<Integer, Boolean> MATCH = new ConcurrentHashMap<>();
+    static volatile float scaleValue = BuildConfig.SCALE;
+    static volatile boolean loaded = false;
 
-    // system_server: only the status bar height (keeps window insets in sync with SystemUI)
-    static final Pattern SYS = Pattern.compile("^status_bar_height(_.*)?$");
-    // SystemUI: clock / icon / battery / signal sizes + status bar height
+    // SystemUI only: clock / icon / battery / signal sizes. Status bar height is NOT touched.
     static final Pattern UI_INC = Pattern.compile(
-            "^status_bar_height(_.*)?$"
-            + "|^(status_bar|statusbar|battery|signal|wifi|mobile|system_icon).*"
-            + "(clock_size|icon_size|icon_drawing_size|icon_width|icon_height|battery.*(size|width|height)|text_size)"
+            "^(status_bar|statusbar|battery|signal|wifi|mobile|system_icon).*"
+            + "(clock_size|icon_size|icon_drawing_size|icon_width|icon_height|icons_height|battery.*(size|width|height)|text_size)"
             + "|^battery.*(size|width|height)");
     static final Pattern UI_EXC = Pattern.compile(
-            "padding|margin|notification|keyguard|lockscreen|qs_|quick|shelf|ongoing|chip|privacy|ambient|heads_up|gesture|min_|max_");
+            "^status_bar_height|padding|margin|notification|keyguard|lockscreen|qs_|quick|shelf|ongoing|chip|privacy|ambient|heads_up|gesture|min_|max_");
+
+    /** Scale in percent, read from Settings.System (written by the module app). */
+    static float currentScale() {
+        if (!loaded) {
+            try {
+                Object app = Class.forName("android.app.ActivityThread").getMethod("currentApplication").invoke(null);
+                if (app != null) {
+                    ContentResolver cr = ((Context) app).getContentResolver();
+                    int pct = Settings.System.getInt(cr, KEY, Math.round(BuildConfig.SCALE * 100f));
+                    scaleValue = Math.max(0.5f, Math.min(3f, pct / 100f));
+                    loaded = true;
+                    XposedBridge.log("SbScale: scale=" + scaleValue);
+                }
+            } catch (Throwable ignored) { }
+        }
+        return scaleValue;
+    }
 
     static float factor(Resources res, int id) {
-        Float c = CACHE.get(id);
-        if (c != null) return c;
-        float f = 1f;
-        try {
-            if ("dimen".equals(res.getResourceTypeName(id))) {
-                String n = res.getResourceEntryName(id);
-                boolean m = sysServer
-                        ? SYS.matcher(n).find()
-                        : (UI_INC.matcher(n).find() && !UI_EXC.matcher(n).find());
-                if (m) {
-                    f = S;
-                    XposedBridge.log("SbScale: scaling " + n + " x" + S);
+        Boolean m = MATCH.get(id);
+        if (m == null) {
+            boolean hit = false;
+            try {
+                if ("dimen".equals(res.getResourceTypeName(id))) {
+                    String n = res.getResourceEntryName(id);
+                    hit = UI_INC.matcher(n).find() && !UI_EXC.matcher(n).find();
+                    if (hit) XposedBridge.log("SbScale: matched " + n);
                 }
-            }
-        } catch (Throwable ignored) { }
-        CACHE.put(id, f);
-        return f;
+            } catch (Throwable ignored) { }
+            MATCH.put(id, hit);
+            m = hit;
+        }
+        return m ? currentScale() : 1f;
     }
 
     static Object scale(Object r, float f, boolean positiveOnly) {
@@ -157,20 +178,120 @@ public class Hook implements IXposedHookLoadPackage {
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        boolean isSys = "android".equals(lpparam.packageName);
-        boolean isUi = "com.android.systemui".equals(lpparam.packageName);
-        if (!isSys && !isUi) return;
-        sysServer = isSys;
-        XposedBridge.log("SbScale: loaded in " + lpparam.packageName + ", scale=" + S);
-
+        if (!"com.android.systemui".equals(lpparam.packageName)) return;
+        XposedBridge.log("SbScale: loaded in SystemUI");
         for (String m : new String[]{"getDimensionPixelSize", "getDimension", "getDimensionPixelOffset"}) {
             XposedBridge.hookAllMethods(Resources.class, m, RES_HOOK);
         }
-        if (isUi) {
-            for (String m : new String[]{"getDimensionPixelSize", "getDimension", "getDimensionPixelOffset", "getLayoutDimension"}) {
-                XposedBridge.hookAllMethods(TypedArray.class, m, TA_HOOK);
-            }
+        for (String m : new String[]{"getDimensionPixelSize", "getDimension", "getDimensionPixelOffset", "getLayoutDimension"}) {
+            XposedBridge.hookAllMethods(TypedArray.class, m, TA_HOOK);
         }
+    }
+}
+__EOF__
+mkdir -p "app/src/main/java/com/example/sbscale"
+cat > "app/src/main/java/com/example/sbscale/MainActivity.java" <<'__EOF__'
+package com.example.sbscale;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Bundle;
+import android.provider.Settings;
+import android.view.Gravity;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.SeekBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+public class MainActivity extends Activity {
+    static final String KEY = "sbscale_pct";
+    int pct;
+    TextView label;
+
+    int dp(int x) { return (int) (x * getResources().getDisplayMetrics().density); }
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().setStatusBarColor(Color.parseColor("#0F1115"));
+        getWindow().setNavigationBarColor(Color.parseColor("#0F1115"));
+        pct = Settings.System.getInt(getContentResolver(), KEY, Math.round(BuildConfig.SCALE * 100f));
+        pct = Math.max(100, Math.min(200, pct));
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.parseColor("#0F1115"));
+        root.setPadding(dp(24), dp(64), dp(24), dp(24));
+
+        TextView title = new TextView(this);
+        title.setText("狀態列大小");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(26);
+        root.addView(title);
+
+        label = new TextView(this);
+        label.setTextColor(Color.parseColor("#4C8DFF"));
+        label.setTextSize(48);
+        label.setGravity(Gravity.CENTER);
+        label.setPadding(0, dp(40), 0, dp(16));
+        root.addView(label);
+
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(100);
+        bar.setProgress(pct - 100);
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(SeekBar s, int p, boolean u) { pct = 100 + p; show(); }
+            public void onStartTrackingTouch(SeekBar s) {}
+            public void onStopTrackingTouch(SeekBar s) {}
+        });
+        root.addView(bar);
+
+        Button apply = new Button(this);
+        apply.setText("套用（會重啟系統介面）");
+        apply.setAllCaps(false);
+        apply.setOnClickListener(v -> apply());
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(54));
+        lp.topMargin = dp(32);
+        root.addView(apply, lp);
+
+        Button reset = new Button(this);
+        reset.setText("恢復 100%");
+        reset.setAllCaps(false);
+        reset.setOnClickListener(v -> { pct = 100; bar.setProgress(0); show(); apply(); });
+        LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(-1, dp(54));
+        lp2.topMargin = dp(12);
+        root.addView(reset, lp2);
+
+        TextView hint = new TextView(this);
+        hint.setText("需要在 LSPosed 啟用本模組並勾選「系統介面」。套用會用 root 重啟 SystemUI，畫面會黑一下。");
+        hint.setTextColor(Color.parseColor("#8A93A3"));
+        hint.setTextSize(12);
+        hint.setPadding(0, dp(24), 0, 0);
+        root.addView(hint);
+
+        setContentView(root);
+        show();
+    }
+
+    void show() { label.setText(pct + "%"); }
+
+    void apply() {
+        if (!Settings.System.canWrite(this)) {
+            Toast.makeText(this, "請先允許「修改系統設定」，回來再按一次", Toast.LENGTH_LONG).show();
+            startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName())));
+            return;
+        }
+        Settings.System.putInt(getContentResolver(), KEY, pct);
+        new Thread(() -> {
+            try {
+                Runtime.getRuntime().exec(new String[]{"su", "-c", "killall com.android.systemui"}).waitFor();
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "已儲存，但無法取得 root，請重開機生效", Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 }
 __EOF__
