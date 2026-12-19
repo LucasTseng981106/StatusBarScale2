@@ -98,6 +98,7 @@ import android.view.View;
 import android.widget.TextView;
 
 import java.util.Collections;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.Set;
 import java.util.WeakHashMap;
 
@@ -173,6 +174,8 @@ public class Hook implements IXposedHookLoadPackage {
                 TextView tv = (TextView) p.thisObject;
                 float s = currentScale();
                 if (s <= 1.001f || !inBar(tv)) return;
+                if (p.args.length == 2 && p.args[0] instanceof Integer
+                        && ((Integer) p.args[0]) == TypedValue.COMPLEX_UNIT_PX) return; // dimens already scaled
                 int i = p.args.length - 1;
                 if (p.args[i] instanceof Float) p.args[i] = ((Float) p.args[i]) * s;
             } catch (Throwable ignored) { }
@@ -188,7 +191,8 @@ public class Hook implements IXposedHookLoadPackage {
                 float s = currentScale();
                 if (s <= 1.001f || DONE.contains(tv) || !inBar(tv)) return;
                 DONE.add(tv);
-                tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, tv.getTextSize()); // goes through SET_SIZE
+                if (tv.getEllipsize() != null) return; // would be truncated when enlarged (e.g. carrier text)
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, tv.getTextSize() * Math.min(s, 2f));
                 if (logged++ < 20) XposedBridge.log("SbScale: text scaled in " + tv.getClass().getName());
             } catch (Throwable ignored) { }
         }
@@ -207,6 +211,37 @@ public class Hook implements IXposedHookLoadPackage {
                 Configuration n = new Configuration(c);
                 n.fontScale = c.fontScale * Math.min(s, 2f);
                 p.setResult(n);
+            } catch (Throwable ignored) { }
+        }
+    };
+
+    static final ConcurrentHashMap<Integer, Boolean> SP = new ConcurrentHashMap<>();
+    static int spLogged = 0;
+
+    /** Like the system Font size: every dimension declared in sp, read through the status bar's Resources, is scaled. */
+    static final XC_MethodHook DIMEN = new XC_MethodHook() {
+        @Override
+        protected void afterHookedMethod(MethodHookParam p) {
+            try {
+                if (!TARGET.contains(p.thisObject)) return;
+                if (p.args == null || p.args.length != 1 || !(p.args[0] instanceof Integer)) return;
+                float s = Math.min(currentScale(), 2f);
+                if (s <= 1.001f) return;
+                int id = (Integer) p.args[0];
+                Boolean sp = SP.get(id);
+                if (sp == null) {
+                    Resources r = (Resources) p.thisObject;
+                    TypedValue tv = new TypedValue();
+                    r.getValue(id, tv, true);
+                    sp = tv.type == TypedValue.TYPE_DIMENSION
+                            && ((tv.data >> TypedValue.COMPLEX_UNIT_SHIFT) & TypedValue.COMPLEX_UNIT_MASK) == TypedValue.COMPLEX_UNIT_SP;
+                    SP.put(id, sp);
+                    if (sp && spLogged++ < 40) XposedBridge.log("SbScale: sp dimen " + r.getResourceEntryName(id));
+                }
+                if (!sp) return;
+                Object res = p.getResult();
+                if (res instanceof Integer) p.setResult(Math.max(1, Math.round(((Integer) res) * s)));
+                else if (res instanceof Float) p.setResult(((Float) res) * s);
             } catch (Throwable ignored) { }
         }
     };
@@ -247,6 +282,9 @@ public class Hook implements IXposedHookLoadPackage {
             XposedBridge.log("SbScale: KeyguardStatusBarView not found: " + t);
         }
         XposedBridge.hookAllMethods(Resources.class, "getConfiguration", CONFIG);
+        for (String m : new String[]{"getDimension", "getDimensionPixelSize", "getDimensionPixelOffset"}) {
+            XposedBridge.hookAllMethods(Resources.class, m, DIMEN);
+        }
         if (PSB != null) XposedBridge.hookAllConstructors(PSB, registerRes(false));
         if (KG != null) XposedBridge.hookAllConstructors(KG, registerRes(true));
         XposedBridge.hookAllMethods(TextView.class, "setTextSize", SET_SIZE);
