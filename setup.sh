@@ -91,10 +91,13 @@ package com.example.sbscale;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.util.TypedValue;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.FrameLayout;
-import android.widget.RelativeLayout;
+import android.widget.TextView;
+
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -102,20 +105,22 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * Status-bar-only "DPI": lay the status bar root view out in a (1/scale) sized space,
- * then scale it back up by `scale` with pivot (0,0). Everything inside (clock, icons,
- * battery, Compose content) grows together, like a higher density just for this view.
+ * Status bar text size only (no view scaling, so nothing gets blurry).
+ * Every TextView inside the status bar (home/apps) and, optionally, the lock screen status bar
+ * gets its text size multiplied by the configured scale.
  */
 public class Hook implements IXposedHookLoadPackage {
     static volatile float scaleValue = BuildConfig.SCALE;
     static volatile boolean loaded = false;
     static volatile boolean reading = false;
+    static volatile boolean lockOn = false;
     static int attempts = 0;
     static Class<?> PSB;
     static Class<?> KG;
-    static volatile boolean lockOn = false;
+    static final Set<View> DONE = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<View, Boolean>()));
+    static int logged = 0;
 
-    /** Scale read from the module app's ContentProvider (content://com.example.sbscale.cfg/pct). */
+    /** Scale (and lock-screen switch) from the module app's ContentProvider. */
     static float currentScale() {
         if (!loaded && !reading && attempts < 5) {
             reading = true;
@@ -146,73 +151,41 @@ public class Hook implements IXposedHookLoadPackage {
         return scaleValue;
     }
 
-    static int shrink(int spec, float s) {
-        int mode = View.MeasureSpec.getMode(spec);
-        if (mode == View.MeasureSpec.UNSPECIFIED) return spec;
-        return View.MeasureSpec.makeMeasureSpec(Math.round(View.MeasureSpec.getSize(spec) / s), mode);
+    static boolean inBar(View v) {
+        Object o = v;
+        for (int d = 0; o != null && d < 20; d++) {
+            if (PSB != null && PSB.isInstance(o)) return true;
+            if (lockOn && KG != null && KG.isInstance(o)) return true;
+            o = (o instanceof View) ? ((View) o).getParent() : null;
+        }
+        return false;
     }
 
-    static final XC_MethodHook MEASURE = new XC_MethodHook() {
+    /** Multiply any setTextSize() call made on a status bar TextView. */
+    static final XC_MethodHook SET_SIZE = new XC_MethodHook() {
         @Override
         protected void beforeHookedMethod(MethodHookParam p) {
             try {
-                if (PSB == null || !PSB.isInstance(p.thisObject)) return;
+                TextView tv = (TextView) p.thisObject;
                 float s = currentScale();
-                if (s <= 1.001f) return;
-                View v = (View) p.thisObject;
-                p.args[0] = shrink((Integer) p.args[0], s);
-                p.args[1] = shrink((Integer) p.args[1], s);
-                if (v.getScaleX() != s || v.getPivotX() != 0f || v.getPivotY() != 0f) {
-                    v.setPivotX(0f);
-                    v.setPivotY(0f);
-                    v.setScaleX(s);
-                    v.setScaleY(s);
-                    XposedBridge.log("SbScale: status bar scaled x" + s);
-                }
+                if (s <= 1.001f || !inBar(tv)) return;
+                int i = p.args.length - 1;
+                if (p.args[i] instanceof Float) p.args[i] = ((Float) p.args[i]) * s;
             } catch (Throwable ignored) { }
         }
     };
 
-    /**
-     * The system sets the status bar's left/right insets (rounded corners, cutout) as padding in px.
-     * Because we scale the whole view, divide left/right padding by the scale so the visible
-     * margin stays the same as stock.
-     */
-    static final XC_MethodHook PADDING = new XC_MethodHook() {
-        @Override
-        protected void beforeHookedMethod(MethodHookParam p) {
-            try {
-                if (PSB == null || !PSB.isInstance(p.thisObject)) return;
-                float s = currentScale();
-                if (s <= 1.001f || p.args == null || p.args.length != 4) return;
-                if (!(p.args[0] instanceof Integer) || !(p.args[2] instanceof Integer)) return;
-                p.args[0] = Math.round(((Integer) p.args[0]) / s);
-                p.args[2] = Math.round(((Integer) p.args[2]) / s);
-            } catch (Throwable ignored) { }
-        }
-    };
-
-    /** Lock screen: leave the container alone, scale right group about its right edge, others about their centre. */
-    static final XC_MethodHook LAYOUT = new XC_MethodHook() {
+    /** First time a status bar TextView is attached: apply the scale to the size it already has. */
+    static final XC_MethodHook ATTACH = new XC_MethodHook() {
         @Override
         protected void afterHookedMethod(MethodHookParam p) {
             try {
-                if (KG == null || !KG.isInstance(p.thisObject)) return;
+                TextView tv = (TextView) p.thisObject;
                 float s = currentScale();
-                if (!lockOn || s <= 1.001f) return;
-                ViewGroup g = (ViewGroup) p.thisObject;
-                int W = g.getWidth();
-                for (int i = 0; i < g.getChildCount(); i++) {
-                    View c = g.getChildAt(i);
-                    int w = c.getWidth(), h = c.getHeight();
-                    if (c.getVisibility() == View.GONE || w <= 0 || h <= 0) continue;
-                    // right-aligned group keeps its right edge; everything else grows about its own centre
-                    float px = c.getRight() > W * 0.85f ? w : w / 2f;
-                    c.setPivotX(px);
-                    c.setPivotY(h / 2f);
-                    c.setScaleX(s);
-                    c.setScaleY(s);
-                }
+                if (s <= 1.001f || DONE.contains(tv) || !inBar(tv)) return;
+                DONE.add(tv);
+                tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, tv.getTextSize()); // goes through SET_SIZE
+                if (logged++ < 20) XposedBridge.log("SbScale: text scaled in " + tv.getClass().getName());
             } catch (Throwable ignored) { }
         }
     };
@@ -222,21 +195,19 @@ public class Hook implements IXposedHookLoadPackage {
         if (!"com.android.systemui".equals(lpparam.packageName)) return;
         try {
             PSB = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.PhoneStatusBarView");
-            XposedBridge.hookAllMethods(FrameLayout.class, "onMeasure", MEASURE);
-            XposedBridge.hookAllMethods(View.class, "setPadding", PADDING);
-            XposedBridge.hookAllMethods(View.class, "setPaddingRelative", PADDING);
-            XposedBridge.log("SbScale: hooked PhoneStatusBarView measure + padding");
+            XposedBridge.log("SbScale: found PhoneStatusBarView");
         } catch (Throwable t) {
             XposedBridge.log("SbScale: PhoneStatusBarView not found: " + t);
         }
         try {
             KG = lpparam.classLoader.loadClass("com.android.systemui.statusbar.phone.KeyguardStatusBarView");
-            XposedBridge.hookAllMethods(RelativeLayout.class, "onLayout", LAYOUT);
-            XposedBridge.hookAllMethods(FrameLayout.class, "onLayout", LAYOUT);
-            XposedBridge.log("SbScale: found KeyguardStatusBarView, super=" + KG.getSuperclass().getName());
+            XposedBridge.log("SbScale: found KeyguardStatusBarView");
         } catch (Throwable t) {
             XposedBridge.log("SbScale: KeyguardStatusBarView not found: " + t);
         }
+        XposedBridge.hookAllMethods(TextView.class, "setTextSize", SET_SIZE);
+        XposedBridge.hookAllMethods(TextView.class, "onAttachedToWindow", ATTACH);
+        XposedBridge.log("SbScale: text hooks installed");
     }
 }
 __EOF__
@@ -302,7 +273,7 @@ public class MainActivity extends Activity {
         root.setPadding(dp(24), dp(64), dp(24), dp(24));
 
         TextView title = new TextView(this);
-        title.setText("狀態列大小");
+        title.setText("狀態列文字大小");
         title.setTextColor(Color.WHITE);
         title.setTextSize(26);
         root.addView(title);
@@ -341,7 +312,7 @@ public class MainActivity extends Activity {
         root.addView(reset, lp2);
 
         android.widget.Switch lockSw = new android.widget.Switch(this);
-        lockSw.setText("鎖定畫面也放大（實驗中）");
+        lockSw.setText("鎖定畫面文字也放大");
         lockSw.setTextColor(Color.WHITE);
         lockSw.setChecked(getSharedPreferences("cfg", 0).getBoolean("lock", false));
         lockSw.setOnCheckedChangeListener((v, on) -> getSharedPreferences("cfg", 0).edit().putBoolean("lock", on).commit());
@@ -350,7 +321,7 @@ public class MainActivity extends Activity {
         root.addView(lockSw, lp3);
 
         TextView hint = new TextView(this);
-        hint.setText("需要在 LSPosed 啟用本模組並勾選「系統介面」。套用會存下倍率並用 root 重啟 SystemUI，畫面會黑一下。");
+        hint.setText("只放大狀態列的文字，圖示不變。需要在 LSPosed 啟用本模組並勾選「系統介面」。套用會存下倍率並用 root 重啟 SystemUI，畫面會黑一下。");
         hint.setTextColor(Color.parseColor("#8A93A3"));
         hint.setTextSize(12);
         hint.setPadding(0, dp(24), 0, 0);
