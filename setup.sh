@@ -89,8 +89,6 @@ cat > "app/src/main/java/com/example/sbscale/Hook.java" <<'__EOF__'
 package com.example.sbscale;
 
 import android.content.Context;
-import android.content.res.Configuration;
-import android.content.res.Resources;
 import android.database.Cursor;
 import android.net.Uri;
 import android.util.TypedValue;
@@ -98,7 +96,6 @@ import android.view.View;
 import android.widget.TextView;
 
 import java.util.Collections;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.Set;
 import java.util.WeakHashMap;
 
@@ -122,8 +119,6 @@ public class Hook implements IXposedHookLoadPackage {
     static Class<?> KG;
     static final Set<View> DONE = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<View, Boolean>()));
     static int logged = 0;
-    /** Resources objects belonging to the status bar window(s): their fontScale is raised. */
-    static final Set<Resources> TARGET = Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<Resources, Boolean>()));
 
     /** Scale (and lock-screen switch) from the module app's ContentProvider. */
     static float currentScale() {
@@ -198,74 +193,6 @@ public class Hook implements IXposedHookLoadPackage {
         }
     };
 
-    /** Compose (and anything else) reading fontScale from the status bar's Resources sees a larger one. */
-    static final XC_MethodHook CONFIG = new XC_MethodHook() {
-        @Override
-        protected void afterHookedMethod(MethodHookParam p) {
-            try {
-                if (!TARGET.contains(p.thisObject)) return;
-                float s = currentScale();
-                if (s <= 1.001f) return;
-                Configuration c = (Configuration) p.getResult();
-                if (c == null) return;
-                Configuration n = new Configuration(c);
-                n.fontScale = c.fontScale * Math.min(s, 2f);
-                p.setResult(n);
-            } catch (Throwable ignored) { }
-        }
-    };
-
-    static final ConcurrentHashMap<Integer, Boolean> SP = new ConcurrentHashMap<>();
-    static int spLogged = 0;
-
-    /** Like the system Font size: every dimension declared in sp, read through the status bar's Resources, is scaled. */
-    static final XC_MethodHook DIMEN = new XC_MethodHook() {
-        @Override
-        protected void afterHookedMethod(MethodHookParam p) {
-            try {
-                if (!TARGET.contains(p.thisObject)) return;
-                if (p.args == null || p.args.length != 1 || !(p.args[0] instanceof Integer)) return;
-                float s = Math.min(currentScale(), 2f);
-                if (s <= 1.001f) return;
-                int id = (Integer) p.args[0];
-                Boolean sp = SP.get(id);
-                if (sp == null) {
-                    Resources r = (Resources) p.thisObject;
-                    TypedValue tv = new TypedValue();
-                    r.getValue(id, tv, true);
-                    sp = tv.type == TypedValue.TYPE_DIMENSION
-                            && ((tv.data >> TypedValue.COMPLEX_UNIT_SHIFT) & TypedValue.COMPLEX_UNIT_MASK) == TypedValue.COMPLEX_UNIT_SP;
-                    SP.put(id, sp);
-                    if (sp && spLogged++ < 40) XposedBridge.log("SbScale: sp dimen " + r.getResourceEntryName(id));
-                }
-                if (!sp) return;
-                Object res = p.getResult();
-                if (res instanceof Integer) p.setResult(Math.max(1, Math.round(((Integer) res) * s)));
-                else if (res instanceof Float) p.setResult(((Float) res) * s);
-            } catch (Throwable ignored) { }
-        }
-    };
-
-    static XC_MethodHook registerRes(final boolean isLock) {
-        return new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam p) {
-                try {
-                    currentScale();
-                    if (isLock && !lockOn) return;
-                    View v = (View) p.thisObject;
-                    Resources r = v.getContext().getResources();
-                    TARGET.add(r);
-                    Resources appRes = v.getContext().getApplicationContext().getResources();
-                    XposedBridge.log("SbScale: fontScale override on " + v.getClass().getSimpleName()
-                            + (r == appRes ? " [SHARED with app resources -> affects all SystemUI]" : " [own resources]"));
-                } catch (Throwable t) {
-                    XposedBridge.log("SbScale: register failed " + t);
-                }
-            }
-        };
-    }
-
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (!"com.android.systemui".equals(lpparam.packageName)) return;
@@ -281,12 +208,6 @@ public class Hook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log("SbScale: KeyguardStatusBarView not found: " + t);
         }
-        XposedBridge.hookAllMethods(Resources.class, "getConfiguration", CONFIG);
-        for (String m : new String[]{"getDimension", "getDimensionPixelSize", "getDimensionPixelOffset"}) {
-            XposedBridge.hookAllMethods(Resources.class, m, DIMEN);
-        }
-        if (PSB != null) XposedBridge.hookAllConstructors(PSB, registerRes(false));
-        if (KG != null) XposedBridge.hookAllConstructors(KG, registerRes(true));
         XposedBridge.hookAllMethods(TextView.class, "setTextSize", SET_SIZE);
         XposedBridge.hookAllMethods(TextView.class, "onAttachedToWindow", ATTACH);
         XposedBridge.log("SbScale: text hooks installed");
